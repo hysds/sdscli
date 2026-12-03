@@ -314,11 +314,18 @@ class TestAll(SingleMachineCase):
         stop_grq.assert_not_called()
         execute.assert_called_once_with(fab.supervisord_stop, roles=["mozart"])
 
-    def test_status_lists_programs_once(self):
+    def test_status_all_shows_each_component(self):
         with umock.patch.object(status, "print_status") as print_status:
             status.status_comp("all", None)
-        shown = [c.args[3] for c in print_status.call_args_list if c.args[1] in ("grq", "mozart", "metrics", "factotum")]
-        self.assertEqual(shown, [True, False, False, False])
+        shown = [c.args[1] for c in print_status.call_args_list]
+        self.assertEqual(shown[:4], ["grq", "mozart", "metrics", "factotum"])
+
+    def test_status_lists_only_the_components_own_programs(self):
+        for comp in ("grq", "mozart", "metrics", "factotum"):
+            with umock.patch.object(fab, "resolve_role", return_value=(comp, fab.COMP_DIRS[comp], "10.0.0.1")), \
+                    umock.patch.object(fab, "exists", return_value=True), umock.patch.object(fab, "run") as run:
+                fab.status()
+            self.assertEqual(run.call_args.args[0], "supervisorctl status %s:*" % comp)
 
     def test_reset_all_clears_everything_between_one_stop_and_one_start(self):
         with umock.patch.object(reset, "execute") as execute, umock.patch.object(reset, "reset_grq") as reset_grq:
@@ -339,8 +346,9 @@ class TestAll(SingleMachineCase):
         for fn in (g, m, me, f):
             fn.assert_called_once()
 
-    def test_default_status_lists_programs_per_component(self):
-        with umock.patch.object(fab, "single_machine", False), umock.patch.object(status, "print_status") as ps:
-            status.status_comp("all", None)
-        shown = [c.args[3] for c in ps.call_args_list if c.args[1] in ("grq", "mozart", "metrics", "factotum")]
-        self.assertEqual(shown, [True, True, True, True])
+    def test_default_status_lists_all_of_the_hosts_programs(self):
+        with umock.patch.object(fab, "single_machine", False), \
+                umock.patch.object(fab, "resolve_role", return_value=("factotum", "verdi", "10.0.0.1")), \
+                umock.patch.object(fab, "exists", return_value=True), umock.patch.object(fab, "run") as run:
+            fab.status()
+        self.assertEqual(run.call_args.args[0], "supervisorctl status")

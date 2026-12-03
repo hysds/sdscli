@@ -478,7 +478,11 @@ def status():
     hysds_dir = code_dir(hysds_dir)  # the one supervisord runs from mozart's venv on a single machine
     if exists('%s/run/supervisor.sock' % hysds_dir):
         with prefix('source %s/bin/activate' % hysds_dir):
-            run('supervisorctl status')
+            if single_machine and role in COMP_DIRS:
+                # one supervisord runs every component's programs; list only this component's group
+                run('supervisorctl status %s:*' % role, warn_only=True)
+            else:
+                run('supervisorctl status')
     else:
         print(blink(highlight("Supervisord is not running on %s." % role, 'red')))
 
