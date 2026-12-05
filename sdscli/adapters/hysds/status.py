@@ -189,14 +189,10 @@ def print_status(conf, comp, debug=False):
 def status_comp(comp, conf, debug=False):
     """Update component."""
 
-    if comp in ('all', 'grq'):
-        print_status(conf, 'grq', debug)
-    if comp in ('all', 'mozart'):
-        print_status(conf, 'mozart', debug)
-    if comp in ('all', 'metrics'):
-        print_status(conf, 'metrics', debug)
-    if comp in ('all', 'factotum'):
-        print_status(conf, 'factotum', debug)
+    # on a single machine fab.status lists only the component's own supervisord group
+    for name in ('grq', 'mozart', 'metrics', 'factotum'):
+        if comp in ('all', name):
+            print_status(conf, name, debug)
     if comp in ('all', 'ci'):
         print_status(conf, 'ci', debug)
     if comp in ('all', 'verdi'):

@@ -27,6 +27,26 @@ prompt_style = style_from_dict({
 })
 
 
+def send_supervisord_conf(comp, tmpl, config_dir):
+    """Write a component's supervisord config.
+
+    On a single machine (HC-672) every component's programs go to ~/<config_dir>/etc/programs.conf, which
+    mozart's one supervisord.conf includes; otherwise it is the component's own supervisord.conf.
+    """
+    dest = 'programs.conf' if fab.single_machine else 'supervisord.conf'
+    if fab.single_machine and comp == 'mozart':
+        execute(fab.rm_rf, '~/mozart/etc/supervisord.conf', roles=[comp])
+        execute(fab.send_template_user_override, 'supervisord.conf.single_machine',
+                '~/mozart/etc/supervisord.conf', '~/mozart/ops/hysds/configs/supervisor',
+                roles=[comp])
+    execute(fab.rm_rf, f'~/{config_dir}/etc/{dest}', roles=[comp])
+    execute(fab.send_template_user_override, tmpl,
+            f'~/{config_dir}/etc/{dest}', '~/mozart/ops/hysds/configs/supervisor',
+            roles=[comp])
+    if fab.single_machine:
+        execute(fab.add_supervisord_group, comp, config_dir, roles=[comp])
+
+
 def update_mozart(conf, ndeps=False, config_only=False, comp='mozart'):
     """"Update mozart component."""
 
@@ -92,10 +112,7 @@ def update_mozart(conf, ndeps=False, config_only=False, comp='mozart'):
 
         # update supervisor config
         set_bar_desc(bar, 'Updating supervisor config')
-        execute(fab.rm_rf, '~/mozart/etc/supervisord.conf', roles=[comp])
-        execute(fab.send_template_user_override, 'supervisord.conf.mozart',
-                '~/mozart/etc/supervisord.conf', '~/mozart/ops/hysds/configs/supervisor',
-                roles=[comp])
+        send_supervisord_conf(comp, 'supervisord.conf.mozart', 'mozart')
         bar.update()
 
         # update orchestrator config
@@ -198,73 +215,74 @@ def update_mozart(conf, ndeps=False, config_only=False, comp='mozart'):
         bar.update()
         set_bar_desc(bar, 'Updated mozart')
 
-        # update verdi for code/config bundle
+        # update the verdi code/config bundle staged on mozart (WORKER_STAGING_DIR, default ~/verdi)
+        staging_dir = fab.worker_staging_dir
         set_bar_desc(bar, 'Ensuring HySDS venv')
-        execute(fab.rm_rf, '~/verdi', roles=[comp])
-        execute(fab.ensure_venv, 'verdi',
+        execute(fab.rm_rf, f'~/{staging_dir}', roles=[comp])
+        execute(fab.ensure_venv, staging_dir,
                 update_bash_profile=False, roles=[comp])
         bar.update()
 
         # remove code bundle stuff
         set_bar_desc(bar, 'Remove code bundle')
-        execute(fab.rm_rf, '~/verdi/ops/etc', roles=[comp])
-        execute(fab.rm_rf, '~/verdi/ops/install.sh', roles=[comp])
+        execute(fab.rm_rf, f'~/{staging_dir}/ops/etc', roles=[comp])
+        execute(fab.rm_rf, f'~/{staging_dir}/ops/install.sh', roles=[comp])
         bar.update()
 
         # update
         set_bar_desc(bar, 'Syncing packages')
-        execute(fab.rm_rf, '~/verdi/ops/*', roles=[comp])
-        execute(fab.rsync_code, 'verdi', roles=[comp])
-        execute(fab.set_spyddder_settings, roles=[comp])
+        execute(fab.rm_rf, f'~/{staging_dir}/ops/*', roles=[comp])
+        execute(fab.rsync_code, 'verdi', staging_dir, roles=[comp])
+        execute(fab.set_spyddder_settings, staging_dir, roles=[comp])
         bar.update()
 
         # update reqs
         if not config_only:
             set_bar_desc(bar, 'Updating HySDS core')
-            execute(fab.pip_install_with_req, 'verdi',
-                    '~/verdi/ops/osaka', ndeps, roles=[comp])
+            execute(fab.pip_install_with_req, staging_dir,
+                    f'~/{staging_dir}/ops/osaka', ndeps, roles=[comp])
             bar.update()
-            execute(fab.pip_install_with_req, 'verdi',
-                    '~/verdi/ops/prov_es', ndeps, roles=[comp])
+            execute(fab.pip_install_with_req, staging_dir,
+                    f'~/{staging_dir}/ops/prov_es', ndeps, roles=[comp])
             bar.update()
-            execute(fab.pip_install_with_req, 'verdi',
-                    '~/verdi/ops/hysds_commons', ndeps, roles=[comp])
+            execute(fab.pip_install_with_req, staging_dir,
+                    f'~/{staging_dir}/ops/hysds_commons', ndeps, roles=[comp])
             bar.update()
-            execute(fab.pip_install_with_req, 'verdi',
-                    '~/verdi/ops/hysds', ndeps, roles=[comp])
+            execute(fab.pip_install_with_req, staging_dir,
+                    f'~/{staging_dir}/ops/hysds', ndeps, roles=[comp])
             bar.update()
-            execute(fab.pip_install_with_req, 'verdi',
-                    '~/verdi/ops/sciflo', ndeps, roles=[comp])
+            execute(fab.pip_install_with_req, staging_dir,
+                    f'~/{staging_dir}/ops/sciflo', ndeps, roles=[comp])
             bar.update()
-            execute(fab.pip_install_with_req, 'verdi',
-                    '~/verdi/ops/chimera', ndeps, roles=[comp])
+            execute(fab.pip_install_with_req, staging_dir,
+                    f'~/{staging_dir}/ops/chimera', ndeps, roles=[comp])
             bar.update()
 
         # update celery config
         set_bar_desc(bar, 'Updating celery config')
-        execute(fab.rm_rf, '~/verdi/ops/hysds/celeryconfig.py', roles=[comp])
-        execute(fab.rm_rf, '~/verdi/ops/hysds/celeryconfig.pyc', roles=[comp])
+        execute(fab.rm_rf, f'~/{staging_dir}/ops/hysds/celeryconfig.py', roles=[comp])
+        execute(fab.rm_rf, f'~/{staging_dir}/ops/hysds/celeryconfig.pyc', roles=[comp])
         execute(fab.send_celeryconf, 'verdi-asg', roles=[comp])
         bar.update()
 
         # update supervisor config
         set_bar_desc(bar, 'Updating supervisor config')
-        execute(fab.rm_rf, '~/verdi/etc/supervisord.conf', roles=[comp])
+        execute(fab.rm_rf, f'~/{staging_dir}/etc/supervisord.conf', roles=[comp])
         execute(fab.send_template_user_override, 'supervisord.conf.verdi',
-                '~/verdi/etc/supervisord.conf', '~/mozart/ops/hysds/configs/supervisor',
+                f'~/{staging_dir}/etc/supervisord.conf', '~/mozart/ops/hysds/configs/supervisor',
                 roles=[comp])
         bar.update()
 
         # update datasets config; overwrite datasets config with domain-specific config
         set_bar_desc(bar, 'Updating datasets config')
-        execute(fab.rm_rf, '~/verdi/etc/datasets.json', roles=[comp])
+        execute(fab.rm_rf, f'~/{staging_dir}/etc/datasets.json', roles=[comp])
         execute(fab.send_template, 'datasets.json',
-                '~/verdi/etc/datasets.json', roles=[comp])
+                f'~/{staging_dir}/etc/datasets.json', roles=[comp])
         bar.update()
 
         # ship logstash shipper configs
         set_bar_desc(bar, 'Updating logstash shipper config')
-        execute(fab.send_shipper_conf, 'verdi-asg', '~/verdi/log', conf.get('MOZART_ES_CLUSTER'),
+        execute(fab.send_shipper_conf, 'verdi-asg', f'~/{staging_dir}/log', conf.get('MOZART_ES_CLUSTER'),
                 conf.get('MOZART_REDIS_PVT_IP'), conf.get('METRICS_ES_CLUSTER'),
                 conf.get('METRICS_REDIS_PVT_IP'), roles=[comp])
         bar.update()
@@ -289,10 +307,10 @@ def update_mozart(conf, ndeps=False, config_only=False, comp='mozart'):
 
         # ship the run_podman script
         set_bar_desc(bar, 'Updating run_verdi_podman.sh.tmpl')
-        execute(fab.rm_rf, '~/verdi/ops/hysds-dockerfiles/verdi/run_verdi_podman.sh', roles=[comp])
+        execute(fab.rm_rf, f'~/{staging_dir}/ops/hysds-dockerfiles/verdi/run_verdi_podman.sh', roles=[comp])
         execute(fab.send_template,
                 "run_verdi_podman.sh.tmpl",
-                "~/verdi/ops/hysds-dockerfiles/verdi/run_verdi_podman.sh",
+                f"~/{staging_dir}/ops/hysds-dockerfiles/verdi/run_verdi_podman.sh",
                 "~/mozart/ops/hysds-dockerfiles/verdi",
                 roles=[comp]
         )
@@ -316,7 +334,7 @@ def update_metrics(conf, ndeps=False, config_only=False, comp='metrics'):
         bar.update()
 
         # update
-        if not config_only:
+        if not config_only and not fab.single_machine:
             set_bar_desc(bar, 'Syncing packages')
             execute(fab.rm_rf, '~/metrics/ops/*', roles=[comp])
             execute(fab.rsync_code, 'metrics', roles=[comp])
@@ -348,23 +366,21 @@ def update_metrics(conf, ndeps=False, config_only=False, comp='metrics'):
         execute(fab.send_logstash_jvm_options, 'metrics', roles=[comp])
         bar.update()
 
-        # update celery config
-        set_bar_desc(bar, 'Updating celery config')
-        execute(fab.rm_rf, '~/metrics/ops/hysds/celeryconfig.py', roles=[comp])
-        bar.update()
-        execute(fab.rm_rf, '~/metrics/ops/hysds/celeryconfig.pyc',
-                roles=[comp])
-        bar.update()
-        execute(fab.send_celeryconf, 'metrics', roles=[comp])
-        bar.update()
+        # update celery config (a single machine uses mozart's)
+        if not fab.single_machine:
+            set_bar_desc(bar, 'Updating celery config')
+            execute(fab.rm_rf, '~/metrics/ops/hysds/celeryconfig.py', roles=[comp])
+            bar.update()
+            execute(fab.rm_rf, '~/metrics/ops/hysds/celeryconfig.pyc',
+                    roles=[comp])
+            bar.update()
+            execute(fab.send_celeryconf, 'metrics', roles=[comp])
+            bar.update()
 
         # update supervisor config
         set_bar_desc(bar, 'Updating supervisor config')
-        execute(fab.rm_rf, '~/metrics/etc/supervisord.conf', roles=[comp])
+        send_supervisord_conf(comp, 'supervisord.conf.metrics', 'metrics')
         bar.update()
-        execute(fab.send_template_user_override, 'supervisord.conf.metrics',
-                '~/metrics/etc/supervisord.conf', '~/mozart/ops/hysds/configs/supervisor',
-                roles=[comp])
         bar.update()
 
         # update datasets config; overwrite datasets config with domain-specific config
@@ -411,6 +427,7 @@ def update_grq(conf, ndeps=False, config_only=False, comp='grq'):
     """"Update grq component."""
 
     num_updates = 17 if config_only else 26  # number of progress bar updates
+    code_dir = fab.code_dir('sciflo')  # ~/mozart on a single machine
 
     with tqdm(total=num_updates) as bar:  # progress bar
         # ensure venv
@@ -424,7 +441,7 @@ def update_grq(conf, ndeps=False, config_only=False, comp='grq'):
         bar.update()
 
         # update
-        if not config_only:
+        if not config_only and not fab.single_machine:
             set_bar_desc(bar, 'Syncing packages')
             execute(fab.rm_rf, '~/sciflo/ops/*', roles=[comp])
             execute(fab.rsync_code, 'grq', 'sciflo', roles=[comp])
@@ -459,16 +476,17 @@ def update_grq(conf, ndeps=False, config_only=False, comp='grq'):
                     '~/sciflo/ops/pele', ndeps, roles=[comp])
             bar.update()
 
-        # update celery config
-        set_bar_desc(bar, 'Updating celery config')
-        execute(fab.rm_rf, '~/sciflo/ops/hysds/celeryconfig.py', roles=[comp])
-        execute(fab.rm_rf, '~/sciflo/ops/hysds/celeryconfig.pyc', roles=[comp])
-        execute(fab.send_celeryconf, 'grq', roles=[comp])
-        bar.update()
+        # update celery config (a single machine uses mozart's)
+        if not fab.single_machine:
+            set_bar_desc(bar, 'Updating celery config')
+            execute(fab.rm_rf, '~/sciflo/ops/hysds/celeryconfig.py', roles=[comp])
+            execute(fab.rm_rf, '~/sciflo/ops/hysds/celeryconfig.pyc', roles=[comp])
+            execute(fab.send_celeryconf, 'grq', roles=[comp])
+            bar.update()
 
         # update grq2 config
         set_bar_desc(bar, 'Updating grq2 config')
-        execute(fab.rm_rf, '~/sciflo/ops/grq2/settings.cfg', roles=[comp])
+        execute(fab.rm_rf, f'~/{code_dir}/ops/grq2/settings.cfg', roles=[comp])
         execute(fab.send_grq2conf, roles=[comp])
         bar.update()
 
@@ -479,7 +497,7 @@ def update_grq(conf, ndeps=False, config_only=False, comp='grq'):
 
         # update pele config
         set_bar_desc(bar, 'Updating pele config')
-        execute(fab.rm_rf, '~/sciflo/ops/pele/settings.cfg', roles=[comp])
+        execute(fab.rm_rf, f'~/{code_dir}/ops/pele/settings.cfg', roles=[comp])
         execute(fab.send_peleconf, 'pele_settings.cfg.tmpl', roles=[comp])
         bar.update()
 
@@ -495,10 +513,7 @@ def update_grq(conf, ndeps=False, config_only=False, comp='grq'):
 
         # update supervisor config
         set_bar_desc(bar, 'Updating supervisor config')
-        execute(fab.rm_rf, '~/sciflo/etc/supervisord.conf', roles=[comp])
-        execute(fab.send_template_user_override, 'supervisord.conf.grq',
-                '~/sciflo/etc/supervisord.conf', '~/mozart/ops/hysds/configs/supervisor',
-                roles=[comp])
+        send_supervisord_conf(comp, 'supervisord.conf.grq', 'sciflo')
         bar.update()
 
         # update datasets config; overwrite datasets config with domain-specific config
@@ -527,13 +542,13 @@ def update_grq(conf, ndeps=False, config_only=False, comp='grq'):
 
         # link ssl certs to apps
         execute(fab.ln_sf, '~/ssl/server.key',
-                '~/sciflo/ops/grq2/server.key', roles=[comp])
+                f'~/{code_dir}/ops/grq2/server.key', roles=[comp])
         execute(fab.ln_sf, '~/ssl/server.pem',
-                '~/sciflo/ops/grq2/server.pem', roles=[comp])
+                f'~/{code_dir}/ops/grq2/server.pem', roles=[comp])
         execute(fab.ln_sf, '~/ssl/server.key',
-                '~/sciflo/ops/pele/server.key', roles=[comp])
+                f'~/{code_dir}/ops/pele/server.key', roles=[comp])
         execute(fab.ln_sf, '~/ssl/server.pem',
-                '~/sciflo/ops/pele/server.pem', roles=[comp])
+                f'~/{code_dir}/ops/pele/server.pem', roles=[comp])
         bar.update()
 
         # expose hysds log dir via webdav
@@ -577,7 +592,10 @@ def update_factotum(conf, ndeps=False, config_only=False, comp='factotum'):
         bar.update()
 
         # update
-        if not config_only:
+        if not config_only and fab.single_machine:
+            # factotum runs mozart's code, including spyddder-man
+            execute(fab.set_spyddder_settings, 'mozart', roles=[comp])
+        if not config_only and not fab.single_machine:
             set_bar_desc(bar, 'Syncing packages')
             execute(fab.rm_rf, '~/verdi/ops/*', roles=[comp])
             execute(fab.rsync_code, 'factotum', 'verdi', roles=[comp])
@@ -607,17 +625,20 @@ def update_factotum(conf, ndeps=False, config_only=False, comp='factotum'):
 
         # update celery config
         set_bar_desc(bar, 'Updating celery config')
-        execute(fab.rm_rf, '~/verdi/ops/hysds/celeryconfig.py', roles=[comp])
-        execute(fab.rm_rf, '~/verdi/ops/hysds/celeryconfig.pyc', roles=[comp])
-        execute(fab.send_celeryconf, 'verdi', roles=[comp])
+        if fab.single_machine:
+            # factotum runs mozart's code and celeryconfig (loopback IPs), but the celeryconfig mapped into
+            # job containers must use real IPs: ~/verdi/etc/celeryconfig.py, via HYSDS_CELERY_CFG
+            execute(fab.rm_rf, '~/verdi/etc/celeryconfig.py', roles=[comp])
+            execute(fab.send_celeryconf, 'factotum', roles=[comp])
+        else:
+            execute(fab.rm_rf, '~/verdi/ops/hysds/celeryconfig.py', roles=[comp])
+            execute(fab.rm_rf, '~/verdi/ops/hysds/celeryconfig.pyc', roles=[comp])
+            execute(fab.send_celeryconf, 'verdi', roles=[comp])
         bar.update()
 
         # update supervisor config
         set_bar_desc(bar, 'Updating supervisor config')
-        execute(fab.rm_rf, '~/verdi/etc/supervisord.conf', roles=[comp])
-        execute(fab.send_template_user_override, 'supervisord.conf.factotum',
-                '~/verdi/etc/supervisord.conf', '~/mozart/ops/hysds/configs/supervisor',
-                roles=[comp])
+        send_supervisord_conf(comp, 'supervisord.conf.factotum', 'verdi')
         bar.update()
 
         # update datasets config; overwrite datasets config with domain-specific config
@@ -789,12 +810,17 @@ def update_comp(comp, conf, ndeps=False, config_only=False):
     if comp == 'all':  # if all, create progress bar
         # progress bar
         with tqdm(total=5) as bar:
+            if fab.single_machine:  # the other components need mozart's venv and code
+                set_bar_desc(bar, "Updating mozart")
+                update_mozart(conf, ndeps, config_only)
+                bar.update()
             set_bar_desc(bar, "Updating grq")
             update_grq(conf, ndeps, config_only)
             bar.update()
-            set_bar_desc(bar, "Updating mozart")
-            update_mozart(conf, ndeps, config_only)
-            bar.update()
+            if not fab.single_machine:
+                set_bar_desc(bar, "Updating mozart")
+                update_mozart(conf, ndeps, config_only)
+                bar.update()
             set_bar_desc(bar, "Updating metrics")
             update_metrics(conf, ndeps, config_only)
             bar.update()
@@ -847,6 +873,8 @@ def ship_verdi(conf, encrypt=False, comp='mozart'):
 
     venue = conf.get('VENUE')
     queues = [q['QUEUE_NAME'] for q in conf.get('QUEUES')]
+    # bundle is staged in WORKER_STAGING_DIR (default ~/verdi), see update_mozart()
+    staging_dir = fab.worker_staging_dir
     # progress bar
     with tqdm(total=len(queues)+1) as bar:
 
@@ -865,40 +893,40 @@ def ship_verdi(conf, encrypt=False, comp='mozart'):
 
                 # send queue-specific install.sh script and configs
                 set_bar_desc(queue_bar, 'Sending queue-specific config')
-                execute(fab.rm_rf, '~/verdi/ops/install.sh', roles=[comp])
-                execute(fab.rm_rf, '~/verdi/etc/datasets.json', roles=[comp])
-                execute(fab.rm_rf, '~/verdi/etc/supervisord.conf',
+                execute(fab.rm_rf, f'~/{staging_dir}/ops/install.sh', roles=[comp])
+                execute(fab.rm_rf, f'~/{staging_dir}/etc/datasets.json', roles=[comp])
+                execute(fab.rm_rf, f'~/{staging_dir}/etc/supervisord.conf',
                         roles=[comp])
-                execute(fab.rm_rf, '~/verdi/etc/supervisord.conf.tmpl',
+                execute(fab.rm_rf, f'~/{staging_dir}/etc/supervisord.conf.tmpl',
                         roles=[comp])
-                execute(fab.send_queue_config, queue, roles=[comp])
+                execute(fab.send_queue_config, queue, staging_dir, roles=[comp])
                 execute(fab.chmod, '755',
-                        '~/verdi/ops/install.sh', roles=[comp])
+                        f'~/{staging_dir}/ops/install.sh', roles=[comp])
                 execute(fab.chmod, '644',
-                        '~/verdi/etc/datasets.json', roles=[comp])
+                        f'~/{staging_dir}/etc/datasets.json', roles=[comp])
                 queue_bar.update()
 
                 # copy config
                 set_bar_desc(queue_bar, 'Copying config')
-                execute(fab.rm_rf, '~/verdi/ops/etc', roles=[comp])
-                execute(fab.cp_rp, '~/verdi/etc', '~/verdi/ops/', roles=[comp])
+                execute(fab.rm_rf, f'~/{staging_dir}/ops/etc', roles=[comp])
+                execute(fab.cp_rp, f'~/{staging_dir}/etc', f'~/{staging_dir}/ops/', roles=[comp])
                 queue_bar.update()
 
                 # copy creds
                 set_bar_desc(queue_bar, 'Copying creds')
-                execute(fab.rm_rf, '~/verdi/ops/creds', roles=[comp])
-                execute(fab.mkdir, '~/verdi/ops/creds',
+                execute(fab.rm_rf, f'~/{staging_dir}/ops/creds', roles=[comp])
+                execute(fab.mkdir, f'~/{staging_dir}/ops/creds',
                         'ops', 'ops', roles=[comp])
                 execute(fab.cp_rp_exists, '~/.netrc.verdi',
-                        '~/verdi/ops/creds/.netrc', roles=[comp])
+                        f'~/{staging_dir}/ops/creds/.netrc', roles=[comp])
                 execute(fab.cp_rp_exists, '~/.netrc-os',
-                        '~/verdi/ops/creds/.netrc-os', roles=[comp])
+                        f'~/{staging_dir}/ops/creds/.netrc-os', roles=[comp])
                 execute(fab.cp_rp_exists, '~/.boto.verdi',
-                        '~/verdi/ops/creds/.boto', roles=[comp])
+                        f'~/{staging_dir}/ops/creds/.boto', roles=[comp])
                 execute(fab.cp_rp_exists, '~/.s3cfg.verdi',
-                        '~/verdi/ops/creds/.s3cfg', roles=[comp])
+                        f'~/{staging_dir}/ops/creds/.s3cfg', roles=[comp])
                 execute(fab.cp_rp_exists, '~/.aws.verdi',
-                        '~/verdi/ops/creds/.aws', roles=[comp])
+                        f'~/{staging_dir}/ops/creds/.aws', roles=[comp])
                 queue_bar.update()
 
                 # send work directory stylesheets
@@ -906,9 +934,9 @@ def ship_verdi(conf, encrypt=False, comp='mozart'):
                     get_user_files_path(), 'beefed-autoindex-open_in_new_win.tbz2')
                 set_bar_desc(queue_bar, 'Sending work dir stylesheets')
                 execute(
-                    fab.rm_rf, '~/verdi/ops/beefed-autoindex-open_in_new_win.tbz2', roles=[comp])
+                    fab.rm_rf, f'~/{staging_dir}/ops/beefed-autoindex-open_in_new_win.tbz2', roles=[comp])
                 execute(fab.copy, style_tar,
-                        '~/verdi/ops/beefed-autoindex-open_in_new_win.tbz2', roles=[comp])
+                        f'~/{staging_dir}/ops/beefed-autoindex-open_in_new_win.tbz2', roles=[comp])
                 queue_bar.update()
 
                 # create venue bundle
@@ -917,7 +945,7 @@ def ship_verdi(conf, encrypt=False, comp='mozart'):
                         'ops', 'ops', roles=[comp])
                 execute(
                     fab.rm_rf, f'~/code_configs/{queue}-{venue}.tbz2', roles=[comp])
-                execute(fab.ship_code, '~/verdi/ops',
+                execute(fab.ship_code, f'~/{staging_dir}/ops',
                         f'~/code_configs/{queue}-{venue}.tbz2', encrypt, roles=[comp])
                 queue_bar.update()
             bar.update()
