@@ -1115,6 +1115,12 @@ def send_shipper_conf(node_type, log_dir, cluster_jobs, redis_ip_job_status,
     if node_type == 'mozart':
         upload_template('indexer.conf.mozart', '~/mozart/etc/indexer.conf', use_jinja=True, context=ctx,
                         template_dir=os.path.join(ops_dir, 'mozart/ops/hysds/configs/logstash'))
+        if single_machine:
+            # one indexer on a single machine: mozart's also loads the Metrics rules (-f indexer*.conf), and
+            # metrics' indexer isn't run
+            upload_template('indexer.conf.metrics.single_machine', '~/mozart/etc/indexer_metrics.conf',
+                            use_jinja=True, context=get_context('metrics'),
+                            template_dir=os.path.join(ops_dir, 'mozart/ops/hysds/configs/logstash'))
         upload_template('sdswatch_client.conf', '~/mozart/etc/sdswatch_client.conf', use_jinja=True,
                         context=ctx, template_dir=os.path.join(ops_dir, 'mozart/ops/hysds/configs/logstash'))
         if mozart_es_engine == "opensearch":

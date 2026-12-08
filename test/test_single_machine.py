@@ -290,6 +290,31 @@ class TestSendCeleryconf(SingleMachineCase):
                 fab.send_celeryconf("factotum")
 
 
+class TestSendShipperConf(SingleMachineCase):
+
+    def setUp(self):
+        super().setUp()
+        for name in ("upload_template", "send_template", "run", "get_context"):
+            patcher = umock.patch.object(fab, name)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+        self.get_context.return_value = {}
+
+    def indexer_confs(self):
+        return [c.args[:2] for c in self.upload_template.call_args_list if c.args[0].startswith("indexer")]
+
+    def test_mozart_also_gets_the_metrics_rules(self):
+        fab.send_shipper_conf("mozart", "~/mozart/log", "c", "ip", "c", "ip")
+        self.assertEqual(self.indexer_confs(), [("indexer.conf.mozart", "~/mozart/etc/indexer.conf"),
+                                                ("indexer.conf.metrics.single_machine", "~/mozart/etc/indexer_metrics.conf")])
+        self.get_context.assert_any_call("metrics")  # rendered like metrics' own indexer.conf
+
+    def test_default_mozart_gets_only_its_own_rules(self):
+        with umock.patch.object(fab, "single_machine", False):
+            fab.send_shipper_conf("mozart", "~/mozart/log", "c", "ip", "c", "ip")
+        self.assertEqual(self.indexer_confs(), [("indexer.conf.mozart", "~/mozart/etc/indexer.conf")])
+
+
 class TestKillHung(SingleMachineCase):
 
     def setUp(self):
