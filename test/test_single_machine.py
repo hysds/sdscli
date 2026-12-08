@@ -52,6 +52,14 @@ class SingleMachineCase(unittest.TestCase):
                         umock.patch.dict(fab.context, {"OPS_USER": "ops"})):
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.as_role("factotum")
+
+    def as_role(self, role):
+        """Make resolve_role() return role, as it does inside a Fabric task run with roles=[role]."""
+        for patcher in (umock.patch.dict(fab.env, {"effective_roles": [role], "host_string": "h"}),
+                        umock.patch.dict(fab.env.roledefs, {role: ["h"]})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
 
 class TestSetting(unittest.TestCase):
@@ -125,10 +133,31 @@ class TestPaths(SingleMachineCase):
                     umock.patch.dict(fab.env.roledefs, {role: ["h"]}):
                 self.assertEqual(fab.resolve_role()[1], comp_dir)
 
+    def test_verdi_and_ci_roles_keep_their_own_code(self):
+        # those roles also use ~/verdi, but they run on another host (e.g. the CI server)
+        for role in ("verdi", "ci"):
+            self.as_role(role)
+            self.assertEqual(fab.code_dir("verdi"), "verdi")
+            self.assertEqual(fab.code_dir("sciflo"), "mozart")
+
     def test_code_dir_default(self):
         with umock.patch.object(fab, "single_machine", False):
             self.assertEqual(fab.code_dir("sciflo"), "sciflo")
             self.assertEqual(fab.code_dir("verdi"), "verdi")
+
+
+class TestWorkerStagingDir(unittest.TestCase):
+
+    def test_rejects_folders_that_rm_rf_must_not_remove(self):
+        for name, single in (("mozart", False), ("sciflo", False), ("metrics", True), ("verdi", True),
+                             ("/data/verdi", False), ("a/b", True), ("..", False), (".verdi", True)):
+            with self.assertRaises(RuntimeError, msg=name):
+                fab.check_worker_staging_dir(name, single)
+
+    def test_accepts_the_defaults(self):
+        fab.check_worker_staging_dir("verdi", False)
+        fab.check_worker_staging_dir("verdi-worker", True)
+        self.assertEqual(fab.worker_staging_dir, "verdi")  # unset in the test config
 
 
 class TestEnsureVenv(SingleMachineCase):
@@ -165,6 +194,13 @@ class TestEnsureVenv(SingleMachineCase):
             fab.ensure_venv(hysds_dir)
             self.assertIn("virtualenv --system-site-packages %s" % hysds_dir, self.run.call_args_list[0].args[0])
 
+    def test_verdi_role_gets_its_own_venv(self):
+        self.as_role("verdi")
+        self.exists.return_value = False
+        fab.ensure_venv("verdi")
+        self.abort.assert_not_called()
+        self.assertIn("virtualenv --system-site-packages verdi", self.run.call_args_list[0].args[0])
+
     def test_default_creates_a_venv_per_component(self):
         self.exists.return_value = False
         with umock.patch.object(fab, "single_machine", False):
@@ -196,13 +232,13 @@ class TestSupervisord(SingleMachineCase):
     def test_start_when_running_only_starts_that_component(self):
         self.exists.return_value = True
         fab.verdid_start()
-        self.assertEqual(self.commands(), ["supervisorctl reread", "supervisorctl update",
-                                           "supervisorctl start factotum:*"])
+        # a bare update would also (re)start every other group whose config changed
+        self.assertEqual(self.commands(), ["supervisorctl update factotum", "supervisorctl start factotum:*"])
 
     def test_start_all_when_running(self):
         self.exists.return_value = True
         fab.supervisord_start()
-        self.assertEqual(self.commands()[-1], "supervisorctl start all")
+        self.assertEqual(self.commands(), ["supervisorctl reread", "supervisorctl update", "supervisorctl start all"])
 
     def test_stop_component(self):
         self.exists.return_value = True
@@ -215,7 +251,16 @@ class TestSupervisord(SingleMachineCase):
     def test_stop_all_shuts_down(self):
         self.exists.return_value = True
         fab.supervisord_stop()
+        shutdown, wait = self.commands()
+        self.assertEqual(shutdown, "supervisorctl shutdown")
+        self.assertIn("mozart/run/supervisord.pid", wait)  # returns once supervisord has exited
+
+    def test_verdi_role_stops_its_own_supervisord(self):
+        self.as_role("verdi")
+        self.exists.return_value = True
+        fab.verdid_stop()
         self.assertEqual(self.commands(), ["supervisorctl shutdown"])
+        self.prefix.assert_called_with("source verdi/bin/activate")
 
     def test_stop_when_not_running_is_a_noop(self):
         self.exists.return_value = False
@@ -265,6 +310,12 @@ class TestKillHung(SingleMachineCase):
         self.assertNotIn("grep -v", sfl_term)
         self.assertNotIn("grep -v", sfl_kill)
 
+    def test_verdi_role_uses_the_default_filter(self):
+        self.as_role("verdi")
+        fab.kill_hung()
+        for cmd in self.commands():
+            self.assertIn('-e "$HOME/mozart/" -e "$HOME/sciflo/" -e "$HOME/metrics/"', cmd)
+
     def test_default_skips_other_components_dirs(self):
         with umock.patch.object(fab, "single_machine", False):
             fab.kill_hung()
@@ -312,7 +363,8 @@ class TestAll(SingleMachineCase):
         with umock.patch.object(stop, "execute") as execute, umock.patch.object(stop, "stop_grq") as stop_grq:
             stop.stop_comp("all", None)
         stop_grq.assert_not_called()
-        execute.assert_called_once_with(fab.supervisord_stop, roles=["mozart"])
+        self.assertEqual(execute.call_args_list, [umock.call(fab.supervisord_stop, roles=["mozart"]),
+                                                  umock.call(fab.kill_hung, roles=["factotum"])])
 
     def test_status_all_shows_each_component(self):
         with umock.patch.object(status, "print_status") as print_status:
@@ -326,6 +378,15 @@ class TestAll(SingleMachineCase):
                     umock.patch.object(fab, "exists", return_value=True), umock.patch.object(fab, "run") as run:
                 fab.status()
             self.assertEqual(run.call_args.args[0], "supervisorctl status %s:*" % comp)
+
+    def test_status_of_the_verdi_role_uses_its_own_supervisord(self):
+        with umock.patch.object(fab, "resolve_role", return_value=("verdi", "verdi", "10.0.0.2")), \
+                umock.patch.object(fab, "exists", return_value=True) as exists, \
+                umock.patch.object(fab, "prefix") as prefix, umock.patch.object(fab, "run") as run:
+            fab.status()
+        exists.assert_called_with("verdi/run/supervisor.sock")
+        prefix.assert_called_with("source verdi/bin/activate")
+        self.assertEqual(run.call_args.args[0], "supervisorctl status")
 
     def test_reset_all_clears_everything_between_one_stop_and_one_start(self):
         with umock.patch.object(reset, "execute") as execute, umock.patch.object(reset, "reset_grq") as reset_grq:

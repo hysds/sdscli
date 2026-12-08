@@ -114,6 +114,7 @@ def stop_comp(comp, conf):
         with tqdm(total=1) as bar:
             set_bar_desc(bar, 'Stopping supervisord')
             execute(fab.supervisord_stop, roles=['mozart'])
+            execute(fab.kill_hung, roles=['factotum'])
             bar.update()
             set_bar_desc(bar, "Stopped all")
             print("")

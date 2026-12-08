@@ -132,15 +132,39 @@ context['SINGLE_MACHINE_CLUSTER'] = single_machine  # templates test a real bool
 # directory, relative to OPS_HOME, where mozart stages the code/config bundle shipped to
 # autoscaling verdi workers; override when another component (e.g. factotum on a single
 # machine deployment) already uses ~/verdi. Defaults to verdi-worker on a single machine.
-worker_staging_dir = context.get('WORKER_STAGING_DIR') or ('verdi-worker' if single_machine else 'verdi')
+worker_staging_dir = str(context.get('WORKER_STAGING_DIR') or ('verdi-worker' if single_machine else 'verdi'))
+
+
+def check_worker_staging_dir(name, single):
+    """Raise unless name can be the worker staging dir: 'sds update mozart' replaces ~/<name> with rm -rf."""
+    reserved = {'mozart', 'sciflo', 'metrics'} | ({'verdi'} if single else set())
+    if '/' in name or name.startswith('.') or name in reserved:
+        raise RuntimeError("WORKER_STAGING_DIR: %s can't be used. 'sds update mozart' deletes and recreates "
+                           "~/<WORKER_STAGING_DIR>, so it must be a plain folder name under OPS_HOME that no "
+                           "component uses (not %s)." % (name, ", ".join(sorted(reserved))))
+
+
+check_worker_staging_dir(worker_staging_dir, single_machine)
 
 # component role -> the folder (under OPS_HOME) holding its config and logs
 COMP_DIRS = {'mozart': 'mozart', 'grq': 'sciflo', 'metrics': 'metrics', 'factotum': 'verdi'}
 
 
+def on_single_machine_host():
+    """True if the current task's role is a component of the single machine (mozart, grq, metrics or factotum).
+
+    The verdi and ci roles also use ~/verdi, but they run on other hosts (e.g. a CI server), so they keep their own
+    virtualenv and supervisord.
+    """
+    return single_machine and resolve_role()[0] in COMP_DIRS
+
+
 def code_dir(comp_dir):
-    """Folder holding the virtualenv and ops/ code for a component folder (~/mozart for all on a single machine)."""
-    if single_machine and comp_dir in COMP_DIRS.values():
+    """Folder holding the virtualenv and ops/ code for a component folder (~/mozart for all on a single machine).
+
+    ~/verdi is also the verdi and ci roles' folder, so for it the task's role decides.
+    """
+    if single_machine and comp_dir in COMP_DIRS.values() and (comp_dir != 'verdi' or on_single_machine_host()):
         return 'mozart'
     return comp_dir
 
@@ -497,7 +521,7 @@ def ensure_comp_dirs(comp_dir):
 
 
 def ensure_venv(hysds_dir, update_bash_profile=True, system_site_packages=True, install_supervisor=True):
-    if single_machine and hysds_dir in COMP_DIRS.values() and hysds_dir != 'mozart':
+    if hysds_dir != 'mozart' and code_dir(hysds_dir) == 'mozart':
         ensure_comp_dirs(hysds_dir)
         return
     act_file = "~/%s/bin/activate" % hysds_dir
@@ -680,10 +704,14 @@ def supervisord_start(group=None):
                 for other in COMP_DIRS:
                     if other != group:
                         run('supervisorctl stop %s:*' % other, warn_only=True)
-        else:
+        elif group is None:
             run('supervisorctl reread')
             run('supervisorctl update')
-            run('supervisorctl start %s' % ('all' if group is None else group + ':*'), warn_only=True)
+            run('supervisorctl start all', warn_only=True)
+        else:
+            # only this component's group: a bare update also (re)starts every other group whose config changed
+            run('supervisorctl update %s' % group)
+            run('supervisorctl start %s:*' % group, warn_only=True)
 
 
 def supervisord_clean_start():
@@ -700,6 +728,10 @@ def supervisord_stop(group=None):
         with prefix('source mozart/bin/activate'):
             if group is None:
                 run('supervisorctl shutdown')
+                # shutdown returns before supervisord has exited; wait for its pidfile to go away, so a start
+                # right after (reset all) doesn't find it still shutting down
+                run('for i in $(seq 120); do [ -e mozart/run/supervisord.pid ] || exit 0; sleep 1; done; '
+                    'echo "supervisord did not exit within 120 s" >&2; exit 1')
             else:
                 run('supervisorctl stop %s:*' % group, warn_only=True)
 
@@ -876,7 +908,7 @@ def metricsd_stop():
 ##########################
 
 def kill_hung():
-    if single_machine:
+    if on_single_machine_host():
         # factotum shares the host (and ~/mozart) with the other components. Mozart's
         # sync_ec2_target_tracking_metric-<queue>-job_worker-* monitors also match "job_worker", and
         # their paths can't be told apart from factotum's, so leave those out by name.
@@ -911,7 +943,7 @@ def import_kibana(path):
 
 
 def verdid_start(force=False):
-    if single_machine:
+    if on_single_machine_host():
         return supervisord_start('factotum')
     if not exists('verdi/run/supervisord.pid') or force:
         with prefix('source verdi/bin/activate'):
@@ -920,13 +952,13 @@ def verdid_start(force=False):
 
 def verdid_clean_start():
     run('rm -rf /data/work/scifloWork-ops/* /data/work/jobs/* /data/work/cache/* %s/verdi/log/*' % ops_dir)
-    if single_machine:
+    if on_single_machine_host():
         return supervisord_start('factotum')
     verdid_start(True)
 
 
 def verdid_stop():
-    if single_machine:
+    if on_single_machine_host():
         return supervisord_stop('factotum')
     if exists('verdi/run/supervisor.sock'):
         with prefix('source verdi/bin/activate'):
