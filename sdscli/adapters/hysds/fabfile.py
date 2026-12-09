@@ -7,7 +7,7 @@ from sdscli.conf_utils import get_user_config_path, get_user_files_path
 from sdscli.log_utils import logger
 from fabric.contrib.project import rsync_project
 from fabric.contrib.files import upload_template, exists, append
-from fabric.api import run, cd, put, sudo, prefix, env, settings, hide
+from fabric.api import run, cd, put, sudo, prefix, env, settings, hide, abort
 from copy import deepcopy
 import requests
 from requests.adapters import HTTPAdapter
@@ -117,6 +117,56 @@ env.timeout = 60
 
 # define ops home directory
 ops_dir = context['OPS_HOME']
+
+# HC-672: a single machine deployment runs every component from mozart's virtualenv and code (~/mozart)
+# under one supervisord. Each component keeps its own etc/log/run/bin folder for config and logs.
+
+
+def is_single_machine(ctx):
+    return str(ctx.get('SINGLE_MACHINE_CLUSTER') or '').strip().lower() == 'true'
+
+
+single_machine = is_single_machine(context)
+context['SINGLE_MACHINE_CLUSTER'] = single_machine  # templates test a real boolean, not the string 'false'
+
+# directory, relative to OPS_HOME, where mozart stages the code/config bundle shipped to
+# autoscaling verdi workers; override when another component (e.g. factotum on a single
+# machine deployment) already uses ~/verdi. Defaults to verdi-worker on a single machine.
+worker_staging_dir = str(context.get('WORKER_STAGING_DIR') or ('verdi-worker' if single_machine else 'verdi'))
+
+
+def check_worker_staging_dir(name, single):
+    """Raise unless name can be the worker staging dir: 'sds update mozart' replaces ~/<name> with rm -rf."""
+    reserved = {'mozart', 'sciflo', 'metrics'} | ({'verdi'} if single else set())
+    if '/' in name or name.startswith('.') or name in reserved:
+        raise RuntimeError("WORKER_STAGING_DIR: %s can't be used. 'sds update mozart' deletes and recreates "
+                           "~/<WORKER_STAGING_DIR>, so it must be a plain folder name under OPS_HOME that no "
+                           "component uses (not %s)." % (name, ", ".join(sorted(reserved))))
+
+
+check_worker_staging_dir(worker_staging_dir, single_machine)
+
+# component role -> the folder (under OPS_HOME) holding its config and logs
+COMP_DIRS = {'mozart': 'mozart', 'grq': 'sciflo', 'metrics': 'metrics', 'factotum': 'verdi'}
+
+
+def on_single_machine_host():
+    """True if the current task's role is a component of the single machine (mozart, grq, metrics or factotum).
+
+    The verdi and ci roles also use ~/verdi, but they run on other hosts (e.g. a CI server), so they keep their own
+    virtualenv and supervisord.
+    """
+    return single_machine and resolve_role()[0] in COMP_DIRS
+
+
+def code_dir(comp_dir):
+    """Folder holding the virtualenv and ops/ code for a component folder (~/mozart for all on a single machine).
+
+    ~/verdi is also the verdi and ci roles' folder, so for it the task's role decides.
+    """
+    if single_machine and comp_dir in COMP_DIRS.values() and (comp_dir != 'verdi' or on_single_machine_host()):
+        return 'mozart'
+    return comp_dir
 
 
 ##########################
@@ -281,8 +331,8 @@ def send_template_user_override(tmpl, dest, tmpl_dir=None, node_type=None):
                     template_dir=resolve_files_dir(tmpl, tmpl_dir))
 
 
-def set_spyddder_settings():
-    upload_template('settings.json.tmpl', '~/verdi/ops/spyddder-man/settings.json', use_jinja=True,
+def set_spyddder_settings(dir_path='verdi'):
+    upload_template('settings.json.tmpl', '~/%s/ops/spyddder-man/settings.json' % dir_path, use_jinja=True,
                     context=get_context(), template_dir=os.path.join(ops_dir, 'mozart/ops/spyddder-man'))
 
 
@@ -449,14 +499,31 @@ def systemctl(cmd, service):
 
 def status():
     role, hysds_dir, hostname = resolve_role()
+    hysds_dir = code_dir(hysds_dir)  # the one supervisord runs from mozart's venv on a single machine
     if exists('%s/run/supervisor.sock' % hysds_dir):
         with prefix('source %s/bin/activate' % hysds_dir):
-            run('supervisorctl status')
+            if single_machine and role in COMP_DIRS:
+                # one supervisord runs every component's programs; list only this component's group
+                run('supervisorctl status %s:*' % role, warn_only=True)
+            else:
+                run('supervisorctl status')
     else:
         print(blink(highlight("Supervisord is not running on %s." % role, 'red')))
 
 
+def ensure_comp_dirs(comp_dir):
+    """Single machine: a component other than mozart only keeps its etc/log/run/bin folders."""
+    if not exists("~/mozart/bin/activate"):
+        abort("SINGLE_MACHINE_CLUSTER is true but ~/mozart isn't installed on %s. "
+              "Install it first (install.sh mozart) and run 'sds update mozart'." % env.host_string)
+    for sub_dir in ('etc', 'log', 'run', 'bin'):
+        mkdir('%s/%s' % (comp_dir, sub_dir), context['OPS_USER'], context['OPS_USER'])
+
+
 def ensure_venv(hysds_dir, update_bash_profile=True, system_site_packages=True, install_supervisor=True):
+    if hysds_dir != 'mozart' and code_dir(hysds_dir) == 'mozart':
+        ensure_comp_dirs(hysds_dir)
+        return
     act_file = "~/%s/bin/activate" % hysds_dir
     if system_site_packages:
         venv_cmd = "virtualenv --system-site-packages %s" % hysds_dir
@@ -497,6 +564,7 @@ def install_pkg_es_templates():
     role, hysds_dir, hostname = resolve_role()
     if role not in ('grq', 'mozart'):
         raise RuntimeError("Invalid fabric function for %s." % role)
+    hysds_dir = code_dir(hysds_dir)
     with prefix('source %s/bin/activate' % hysds_dir):
         run('%s/ops/mozart/scripts/install_es_template.sh' % (hysds_dir))
 
@@ -511,6 +579,7 @@ def install_base_es_template():
     dir = role
     if role == "grq":
         dir = "grq2"
+    hysds_dir = code_dir(hysds_dir)
     with prefix('source %s/bin/activate' % hysds_dir):
         run(f'{hysds_dir}/ops/{dir}/scripts/install_base_es_template.sh /tmp/es_template-base.json')
 
@@ -562,7 +631,114 @@ def install_mozart_es_templates():
 ##########################
 # grq functions
 ##########################
+SHARED_SECTION_RE = re.compile(
+    r'^\[(unix_http_server|inet_http_server|supervisord|rpcinterface:[^\]]+|supervisorctl)\]', re.M)
+PROGRAM_RE = re.compile(r'^\[program:([^\]]+)\]', re.M)
+
+
+def find_supervisord_conflicts(confs):
+    """Return problems that would make supervisor silently drop programs when the component configs are included.
+
+    :param confs: dict of config folder -> rendered programs.conf text
+    """
+    problems = []
+    owners = {}
+    for comp_dir, text in sorted(confs.items()):
+        for section in sorted(set(m.group(0) for m in SHARED_SECTION_RE.finditer(text))):
+            problems.append("~/%s/etc/programs.conf has the shared section %s; only the main "
+                            "supervisord.conf may have it (override of the supervisord template?)" % (comp_dir, section))
+        for name in PROGRAM_RE.findall(text):
+            owners.setdefault(name, []).append(comp_dir)
+    for name, dirs in sorted(owners.items()):
+        if len(dirs) > 1:
+            problems.append("program [%s] is defined in more than one component (%s); supervisor would keep "
+                            "only the last. Give each program a unique name." %
+                            (name, ", ".join("~/%s" % d for d in dirs)))
+    return problems
+
+
+def check_supervisord_programs():
+    """Single machine: stop if the components' programs.conf files can't be included together."""
+    confs = {}
+    for comp_dir in COMP_DIRS.values():
+        path = '~/%s/etc/programs.conf' % comp_dir
+        if exists(path):
+            confs[comp_dir] = run('cat %s' % path, quiet=True)
+    problems = find_supervisord_conflicts(confs)
+    if problems:
+        abort("Can't start supervisord on %s:\n  %s" % (env.host_string, "\n  ".join(problems)))
+
+
+def programs_group(comp, text):
+    """Return the [group:<comp>] block listing every program in a rendered programs.conf ('' if it has one).
+
+    Grouping lets `sds start|stop <comp>` act on <comp>:* without each template (or project override)
+    keeping a list of its programs in sync.
+    """
+    if re.search(r'^\[group:', text, re.M):
+        return ''
+    names = PROGRAM_RE.findall(text)
+    return '\n[group:%s]\nprograms=%s\n' % (comp, ','.join(names)) if names else ''
+
+
+def add_supervisord_group(comp, comp_dir):
+    """Single machine: append the component's program group to its rendered programs.conf."""
+    path = '~/%s/etc/programs.conf' % comp_dir
+    block = programs_group(comp, run('cat %s' % path, quiet=True))
+    if block:
+        run("cat >> %s <<'EOF'\n%sEOF" % (path, block))
+
+
+def supervisord_start(group=None):
+    """Single machine: start the one supervisord, or bring up a single component's programs under it.
+
+    With no group, everything is started.
+    """
+    mkdir('mozart/run', context['OPS_USER'], context['OPS_USER'])
+    check_supervisord_programs()
+    with prefix('source mozart/bin/activate'):
+        if not exists('mozart/run/supervisord.pid'):
+            run('supervisord', pty=False)
+            if group is not None:
+                # supervisord autostarts every included program; leave the other components alone
+                for other in COMP_DIRS:
+                    if other != group:
+                        run('supervisorctl stop %s:*' % other, warn_only=True)
+        elif group is None:
+            run('supervisorctl reread')
+            run('supervisorctl update')
+            run('supervisorctl start all', warn_only=True)
+        else:
+            # only this component's group: a bare update also (re)starts every other group whose config changed
+            run('supervisorctl update %s' % group)
+            run('supervisorctl start %s:*' % group, warn_only=True)
+
+
+def supervisord_clean_start():
+    """Single machine: clear grq, metrics and factotum logs and factotum's work dirs (what their resets clear),
+    then start everything under the one supervisord."""
+    run('rm -rf %s/sciflo/log/* %s/metrics/log/* %s/verdi/log/*' % (ops_dir, ops_dir, ops_dir))
+    run('rm -rf /data/work/scifloWork-ops/* /data/work/jobs/* /data/work/cache/*')
+    supervisord_start()
+
+
+def supervisord_stop(group=None):
+    """Single machine: stop a component's programs, or shut down the one supervisord when no group is given."""
+    if exists('mozart/run/supervisor.sock'):
+        with prefix('source mozart/bin/activate'):
+            if group is None:
+                run('supervisorctl shutdown')
+                # shutdown returns before supervisord has exited; wait for its pidfile to go away, so a start
+                # right after (reset all) doesn't find it still shutting down
+                run('for i in $(seq 120); do [ -e mozart/run/supervisord.pid ] || exit 0; sleep 1; done; '
+                    'echo "supervisord did not exit within 120 s" >&2; exit 1')
+            else:
+                run('supervisorctl stop %s:*' % group, warn_only=True)
+
+
 def grqd_start(force=False):
+    if single_machine:
+        return supervisord_start('grq')
     mkdir('sciflo/run', context['OPS_USER'], context['OPS_USER'])
     if not exists('sciflo/run/supervisord.pid') or force:
         with prefix('source sciflo/bin/activate'):
@@ -571,6 +747,8 @@ def grqd_start(force=False):
 
 def grqd_clean_start():
     run('rm -rf %s/sciflo/log/*' % ops_dir)
+    if single_machine:
+        return supervisord_start('grq')
     # with prefix('source %s/sciflo/bin/activate' % ops_dir):
     #    with cd(os.path.join(ops_dir, 'sciflo/ops/grq2/scripts')):
     #        run('./reset_dumby_indices.sh')
@@ -578,35 +756,41 @@ def grqd_clean_start():
 
 
 def grqd_stop():
+    if single_machine:
+        return supervisord_stop('grq')
     if exists('sciflo/run/supervisor.sock'):
         with prefix('source sciflo/bin/activate'):
             run('supervisorctl shutdown')
 
 
 def install_es_template():
-    with prefix('source sciflo/bin/activate'):
-        run('sciflo/ops/grq2/scripts/install_es_template.sh')
+    grq_dir = code_dir('sciflo')
+    with prefix('source %s/bin/activate' % grq_dir):
+        run('%s/ops/grq2/scripts/install_es_template.sh' % grq_dir)
 
 
 def clean_hysds_ios():
-    with prefix('source sciflo/bin/activate'):
-        run('sciflo/ops/grq2/scripts/clean_hysds_ios_indexes.sh https://localhost:9200')
+    grq_dir = code_dir('sciflo')
+    with prefix('source %s/bin/activate' % grq_dir):
+        run('%s/ops/grq2/scripts/clean_hysds_ios_indexes.sh https://localhost:9200' % grq_dir)
 
 
 def create_grq_user_rules_index():
-    with prefix('source ~/sciflo/bin/activate'):
-        with cd('~/sciflo/ops/grq2/scripts'):
+    grq_dir = code_dir('sciflo')
+    with prefix('source ~/%s/bin/activate' % grq_dir):
+        with cd('~/%s/ops/grq2/scripts' % grq_dir):
             run('./create_user_rules_index.py')
 
 
 def create_hysds_ios_grq_index():
-    with prefix('source ~/sciflo/bin/activate'):
-        with cd('~/sciflo/ops/grq2/scripts'):
+    grq_dir = code_dir('sciflo')
+    with prefix('source ~/%s/bin/activate' % grq_dir):
+        with cd('~/%s/ops/grq2/scripts' % grq_dir):
             run('./create_hysds_ios_index.py')
 
 
 def install_ingest_pipeline():
-    with cd('~/sciflo/ops/grq2/scripts'):
+    with cd('~/%s/ops/grq2/scripts' % code_dir('sciflo')):
         run('python install_ingest_pipeline.py')
 
 
@@ -614,6 +798,8 @@ def install_ingest_pipeline():
 # mozart functions
 ##########################
 def mozartd_start(force=False):
+    if single_machine:
+        return supervisord_start('mozart')
     if not exists('mozart/run/supervisord.pid') or force:
         with prefix('source mozart/bin/activate'):
             run('supervisord', pty=False)
@@ -621,10 +807,14 @@ def mozartd_start(force=False):
 
 def mozartd_clean_start():
     run('rm -rf %s/mozart/log/*' % ops_dir)
+    if single_machine:
+        return supervisord_start('mozart')
     mozartd_start(True)
 
 
 def mozartd_stop():
+    if single_machine:
+        return supervisord_stop('mozart')
     if exists('mozart/run/supervisor.sock'):
         with prefix('source mozart/bin/activate'):
             run('supervisorctl shutdown')
@@ -691,6 +881,8 @@ def npm_install_package_json(dest):
 # metrics functions
 ##########################
 def metricsd_start(force=False):
+    if single_machine:
+        return supervisord_start('metrics')
     if not exists('metrics/run/supervisord.pid') or force:
         with prefix('source metrics/bin/activate'):
             run('supervisord', pty=False)
@@ -698,10 +890,14 @@ def metricsd_start(force=False):
 
 def metricsd_clean_start():
     run('rm -rf /home/ops/metrics/log/*')
+    if single_machine:
+        return supervisord_start('metrics')
     metricsd_start(True)
 
 
 def metricsd_stop():
+    if single_machine:
+        return supervisord_stop('metrics')
     if exists('metrics/run/supervisor.sock'):
         with prefix('source metrics/bin/activate'):
             run('supervisorctl shutdown')
@@ -712,19 +908,30 @@ def metricsd_stop():
 ##########################
 
 def kill_hung():
+    if on_single_machine_host():
+        # factotum shares the host (and ~/mozart) with the other components. Mozart's
+        # sync_ec2_target_tracking_metric-<queue>-job_worker-* monitors also match "job_worker", and
+        # their paths can't be told apart from factotum's, so leave those out by name.
+        skip_other_comps = 'grep -v -e sync_ec2_target_tracking_metric'
+        skip_sfl = 'cat'
+    else:
+        # skip processes run from another component's install dir: when components share a host
+        # (e.g. a pre-HC-672 single machine deployment) mozart's monitors also match "job_worker"
+        skip_other_comps = 'grep -v -e "$HOME/mozart/" -e "$HOME/sciflo/" -e "$HOME/metrics/"'
+        skip_sfl = skip_other_comps
     try:
         run(
-            'ps x | grep [j]ob_worker | awk \'{print $1}\' | xargs kill -TERM', quiet=True)
+            'ps x | grep [j]ob_worker | %s | awk \'{print $1}\' | xargs kill -TERM' % skip_other_comps, quiet=True)
     except:
         pass
     try:
         run(
-            'ps x | grep [s]flExec | awk \'{print $1}\' | xargs kill -TERM', quiet=True)
+            'ps x | grep [s]flExec | %s | awk \'{print $1}\' | xargs kill -TERM' % skip_sfl, quiet=True)
     except:
         pass
     try:
         run(
-            'ps x | grep [s]flExec | awk \'{print $1}\' | xargs kill -KILL', quiet=True)
+            'ps x | grep [s]flExec | %s | awk \'{print $1}\' | xargs kill -KILL' % skip_sfl, quiet=True)
     except:
         pass
     ps_x()
@@ -736,6 +943,8 @@ def import_kibana(path):
 
 
 def verdid_start(force=False):
+    if on_single_machine_host():
+        return supervisord_start('factotum')
     if not exists('verdi/run/supervisord.pid') or force:
         with prefix('source verdi/bin/activate'):
             run('supervisord', pty=False)
@@ -743,10 +952,14 @@ def verdid_start(force=False):
 
 def verdid_clean_start():
     run('rm -rf /data/work/scifloWork-ops/* /data/work/jobs/* /data/work/cache/* %s/verdi/log/*' % ops_dir)
+    if on_single_machine_host():
+        return supervisord_start('factotum')
     verdid_start(True)
 
 
 def verdid_stop():
+    if on_single_machine_host():
+        return supervisord_stop('factotum')
     if exists('verdi/run/supervisor.sock'):
         with prefix('source verdi/bin/activate'):
             run('supervisorctl shutdown')
@@ -902,6 +1115,12 @@ def send_shipper_conf(node_type, log_dir, cluster_jobs, redis_ip_job_status,
     if node_type == 'mozart':
         upload_template('indexer.conf.mozart', '~/mozart/etc/indexer.conf', use_jinja=True, context=ctx,
                         template_dir=os.path.join(ops_dir, 'mozart/ops/hysds/configs/logstash'))
+        if single_machine:
+            # one indexer on a single machine: mozart's also loads the Metrics rules (-f indexer*.conf), and
+            # metrics' indexer isn't run
+            upload_template('indexer.conf.metrics.single_machine', '~/mozart/etc/indexer_metrics.conf',
+                            use_jinja=True, context=get_context('metrics'),
+                            template_dir=os.path.join(ops_dir, 'mozart/ops/hysds/configs/logstash'))
         upload_template('sdswatch_client.conf', '~/mozart/etc/sdswatch_client.conf', use_jinja=True,
                         context=ctx, template_dir=os.path.join(ops_dir, 'mozart/ops/hysds/configs/logstash'))
         if mozart_es_engine == "opensearch":
@@ -940,17 +1159,18 @@ def send_shipper_conf(node_type, log_dir, cluster_jobs, redis_ip_job_status,
         send_template("watch_systemd_services.py", "~/sciflo/bin/watch_systemd_services.py")
         run("chmod 755 ~/sciflo/bin/watch_systemd_services.py")
     elif node_type in ('verdi', 'verdi-asg', 'factotum'):
-        upload_template('sdswatch_client.conf', '~/verdi/etc/sdswatch_client.conf', use_jinja=True,
+        verdi_dir = worker_staging_dir if node_type == 'verdi-asg' else 'verdi'
+        upload_template('sdswatch_client.conf', f'~/{verdi_dir}/etc/sdswatch_client.conf', use_jinja=True,
                         context=ctx, template_dir=os.path.join(ops_dir, 'mozart/ops/hysds/configs/logstash'))
         if metrics_es_engine == "opensearch":
-            send_template("run_sdswatch_client_opensearch.sh", "~/verdi/bin/run_sdswatch_client.sh")
+            send_template("run_sdswatch_client_opensearch.sh", f"~/{verdi_dir}/bin/run_sdswatch_client.sh")
         else:
-            send_template("run_sdswatch_client.sh", "~/verdi/bin/run_sdswatch_client.sh")
-        run("chmod 755 ~/verdi/bin/run_sdswatch_client.sh")
-        send_template("watch_supervisord_services.py", "~/verdi/bin/watch_supervisord_services.py")
-        run("chmod 755 ~/verdi/bin/watch_supervisord_services.py")
-        send_template("watch_systemd_services.py", "~/verdi/bin/watch_systemd_services.py")
-        run("chmod 755 ~/verdi/bin/watch_systemd_services.py")
+            send_template("run_sdswatch_client.sh", f"~/{verdi_dir}/bin/run_sdswatch_client.sh")
+        run(f"chmod 755 ~/{verdi_dir}/bin/run_sdswatch_client.sh")
+        send_template("watch_supervisord_services.py", f"~/{verdi_dir}/bin/watch_supervisord_services.py")
+        run(f"chmod 755 ~/{verdi_dir}/bin/watch_supervisord_services.py")
+        send_template("watch_systemd_services.py", f"~/{verdi_dir}/bin/watch_systemd_services.py")
+        run(f"chmod 755 ~/{verdi_dir}/bin/watch_systemd_services.py")
     else:
         raise RuntimeError("Unknown node type: %s" % node_type)
 
@@ -977,10 +1197,14 @@ def send_celeryconf(node_type):
         base_dir = "mozart"
     elif node_type == 'metrics':
         base_dir = "metrics"
-    elif node_type in ('verdi', 'verdi-asg'):
+    elif node_type == 'verdi':
         base_dir = "verdi"
+    elif node_type == 'verdi-asg':
+        base_dir = worker_staging_dir
     elif node_type == 'grq':
         base_dir = "sciflo"
+    elif node_type == 'factotum' and single_machine:
+        ctx = get_context('verdi')
     else:
         raise RuntimeError("Unknown node type: %s" % node_type)
     tmpl = 'celeryconfig.py.tmpl'
@@ -989,7 +1213,10 @@ def send_celeryconf(node_type):
         tmpl_asg = 'celeryconfig.py.tmpl.asg'
         if os.path.exists(os.path.join(user_path, tmpl_asg)):
             tmpl = tmpl_asg
-    dest_file = '~/%s/ops/hysds/celeryconfig.py' % base_dir
+    if node_type == 'factotum':
+        dest_file = '~/verdi/etc/celeryconfig.py'
+    else:
+        dest_file = '~/%s/ops/hysds/celeryconfig.py' % base_dir
     upload_template(tmpl, dest_file, use_jinja=True, context=ctx,
                     template_dir=resolve_files_dir(tmpl, template_dir))
 
@@ -1038,18 +1265,19 @@ def send_hysds_ui_conf():
 
 
 def send_grq2conf():
-    dest_file = '~/sciflo/ops/grq2/settings.cfg'
+    dest_file = '~/%s/ops/grq2/settings.cfg' % code_dir('sciflo')
     upload_template('settings.cfg.tmpl', dest_file, use_jinja=True, context=get_context('grq'),
                     template_dir=os.path.join(ops_dir, 'mozart/ops/grq2/config'))
 
 
 def send_peleconf(send_file='settings.cfg.tmpl', template_dir=get_user_files_path()):
     tmpl_dir = os.path.expanduser(template_dir)
-    dest_file = '~/sciflo/ops/pele/settings.cfg'
+    pele_dir = code_dir('sciflo')
+    dest_file = '~/%s/ops/pele/settings.cfg' % pele_dir
     upload_template(send_file, dest_file, use_jinja=True, context=get_context('grq'),
                     template_dir=tmpl_dir)
-    with prefix('source ~/sciflo/bin/activate'):
-        with cd('~/sciflo/ops/pele'):
+    with prefix('source ~/%s/bin/activate' % pele_dir):
+        with cd('~/%s/ops/pele' % pele_dir):
             run('flask create-db')
             run('flask db init', warn_only=True)
             run('flask db migrate', warn_only=True)
@@ -1085,8 +1313,9 @@ def send_hysds_scripts(node_type):
         send_template("run_docker_registry.sh", "~/sciflo/bin/run_docker_registry.sh")
         run("chmod 755 ~/sciflo/bin/run_docker_registry.sh")
     elif node_type in ('verdi', 'verdi-asg', 'factotum'):
-        send_template("run_docker_registry.sh", "~/verdi/bin/run_docker_registry.sh")
-        run("chmod 755 ~/verdi/bin/run_docker_registry.sh")
+        verdi_dir = worker_staging_dir if node_type == 'verdi-asg' else 'verdi'
+        send_template("run_docker_registry.sh", f"~/{verdi_dir}/bin/run_docker_registry.sh")
+        run(f"chmod 755 ~/{verdi_dir}/bin/run_docker_registry.sh")
     else:
         raise RuntimeError("Unknown node type: %s" % node_type)
 
@@ -1179,14 +1408,14 @@ def send_awscreds(suffix=None):
 ##########################
 # ship verdi code bundle
 ##########################
-def send_queue_config(queue):
+def send_queue_config(queue, dir_path='verdi'):
     ctx = get_context()
     ctx.update({'queue': queue})
-    upload_template('install.sh', '~/verdi/ops/install.sh', use_jinja=True, context=ctx,
+    upload_template('install.sh', '~/%s/ops/install.sh' % dir_path, use_jinja=True, context=ctx,
                     template_dir=get_user_files_path())
-    upload_template('datasets.json.tmpl.asg', '~/verdi/etc/datasets.json',
+    upload_template('datasets.json.tmpl.asg', '~/%s/etc/datasets.json' % dir_path,
                     use_jinja=True, context=ctx, template_dir=get_user_files_path())
-    upload_template('supervisord.conf.tmpl', '~/verdi/etc/supervisord.conf.tmpl',
+    upload_template('supervisord.conf.tmpl', '~/%s/etc/supervisord.conf.tmpl' % dir_path,
                     use_jinja=True, context=ctx, template_dir=get_user_files_path())
 
 
